@@ -1,0 +1,125 @@
+/**
+ * Image quality evaluation.
+ *
+ * Reference-based metrics (PSNR / SSIM) require a ground-truth
+ * high-resolution reference. For single-image enhancement there is no
+ * ground truth, so PSNR/SSIM are NEVER reported as quality scores for
+ * user uploads — reporting invented values would be misleading.
+ *
+ * What IS computed honestly for every job:
+ *  - No-reference sharpness (Laplacian variance)
+ *  - Gradient energy (mean Sobel magnitude)
+ *  - Edge density
+ *  - Luminance contrast (standard deviation)
+ *  - PSNR / SSIM between the naive Lanczos upscale and the enhanced
+ *    output, labelled strictly as a *fidelity* indicator (how far the
+ *    enhancement moved from a plain resize), not as quality.
+ *
+ * The pure psnr() / ssim() functions are exported for the DIV2K
+ * evaluation harness (ground-truth pairs), documented on the About page.
+ */
+
+export interface NoRefMetrics {
+  sharpness: number; // Laplacian variance
+  gradientEnergy: number; // mean Sobel magnitude
+  edgeDensity: number; // % pixels above edge threshold
+  contrastStd: number; // luminance std-dev
+  meanLuminance: number;
+}
+
+export function computeNoReference(canvas: HTMLCanvasElement, sampleScale = 0.5): NoRefMetrics {
+  const w = Math.max(32, Math.round(canvas.width * sampleScale));
+  const h = Math.max(32, Math.round(canvas.height * sampleScale));
+  const c = document.createElement("canvas");
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext("2d", { willReadFrequently: true });
+  if (!ctx) throw new Error("Canvas unavailable.");
+  ctx.drawImage(canvas, 0, 0, w, h);
+  const d = ctx.getImageData(0, 0, w, h).data;
+  const lum = new Float32Array(w * h);
+  for (let p = 0, i = 0; p < w * h; p++, i += 4) {
+    lum[p] = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+  }
+  let mean = 0;
+  for (let i = 0; i < lum.length; i++) mean += lum[i];
+  mean /= lum.length;
+  let variance = 0;
+  for (let i = 0; i < lum.length; i++) variance += (lum[i] - mean) * (lum[i] - mean);
+  const contrastStd = Math.sqrt(variance / lum.length);
+
+  const at = (x: number, y: number) => lum[Math.min(h - 1, Math.max(0, y)) * w + Math.min(w - 1, Math.max(0, x))];
+  let lapSum = 0, lapSq = 0, gradSum = 0, edges = 0, count = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const lap = 4 * at(x, y) - at(x - 1, y) - at(x + 1, y) - at(x, y - 1) - at(x, y + 1);
+      lapSum += lap;
+      lapSq += lap * lap;
+      const gx = -at(x - 1, y - 1) - 2 * at(x - 1, y) - at(x - 1, y + 1) + at(x + 1, y - 1) + 2 * at(x + 1, y) + at(x + 1, y + 1);
+      const gy = -at(x - 1, y - 1) - 2 * at(x, y - 1) - at(x + 1, y - 1) + at(x - 1, y + 1) + 2 * at(x, y + 1) + at(x + 1, y + 1);
+      const mag = Math.hypot(gx, gy);
+      gradSum += mag;
+      if (mag > 60) edges++;
+      count++;
+    }
+  }
+  const lapMean = lapSum / count;
+  return {
+    sharpness: Math.round((lapSq / count - lapMean * lapMean) * 100) / 100,
+    gradientEnergy: Math.round((gradSum / count) * 100) / 100,
+    edgeDensity: Math.round((edges / count) * 10000) / 100,
+    contrastStd: Math.round(contrastStd * 100) / 100,
+    meanLuminance: Math.round(mean * 100) / 100,
+  };
+}
+
+/** PSNR between two same-size RGBA buffers. Requires a real reference. */
+export function psnr(a: Uint8ClampedArray, b: Uint8ClampedArray): number {
+  if (a.length !== b.length) throw new Error("PSNR requires identical dimensions.");
+  let mse = 0;
+  for (let i = 0; i < a.length; i += 4) {
+    for (let ch = 0; ch < 3; ch++) {
+      const diff = a[i + ch] - b[i + ch];
+      mse += diff * diff;
+    }
+  }
+  mse /= (a.length / 4) * 3;
+  if (mse === 0) return 99;
+  return Math.round(10 * Math.log10((255 * 255) / mse) * 100) / 100;
+}
+
+/** Global SSIM between two same-size RGBA buffers (luminance-based). */
+export function ssim(a: Uint8ClampedArray, b: Uint8ClampedArray): number {
+  if (a.length !== b.length) throw new Error("SSIM requires identical dimensions.");
+  const n = a.length / 4;
+  const la = new Float64Array(n);
+  const lb = new Float64Array(n);
+  for (let p = 0, i = 0; p < n; p++, i += 4) {
+    la[p] = 0.299 * a[i] + 0.587 * a[i + 1] + 0.114 * a[i + 2];
+    lb[p] = 0.299 * b[i] + 0.587 * b[i + 1] + 0.114 * b[i + 2];
+  }
+  const meanA = la.reduce((s, v) => s + v, 0) / n;
+  const meanB = lb.reduce((s, v) => s + v, 0) / n;
+  let varA = 0, varB = 0, cov = 0;
+  for (let i = 0; i < n; i++) {
+    varA += (la[i] - meanA) ** 2;
+    varB += (lb[i] - meanB) ** 2;
+    cov += (la[i] - meanA) * (lb[i] - meanB);
+  }
+  varA /= n; varB /= n; cov /= n;
+  const C1 = (0.01 * 255) ** 2;
+  const C2 = (0.03 * 255) ** 2;
+  const v = ((2 * meanA * meanB + C1) * (2 * cov + C2)) / ((meanA ** 2 + meanB ** 2 + C1) * (varA + varB + C2));
+  return Math.round(v * 10000) / 10000;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function deltaPct(before: number, after: number): number {
+  if (before === 0) return 0;
+  return Math.round(((after - before) / before) * 1000) / 10;
+}
