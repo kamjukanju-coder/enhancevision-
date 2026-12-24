@@ -1,0 +1,19 @@
+# EnhanceVision — Python Real-ESRGAN Backend
+
+Flask + PyTorch backend using the genuine pretrained Real-ESRGAN model.
+
+## Setup (Windows)
+
+1. Install Python 3.10 / 3.11, tick "Add python.exe to PATH".
+2. `python -m venv .venv` then `.venv\Scripts\activate`
+3. `pip install -r requirements.txt` (install the CUDA PyTorch build first on GPU machines).
+4. Download `RealESRGAN_x4plus.pth` from the official Real-ESRGAN releases and place it in `models/model_weights/`.
+5. `python app.py` — health check at `http://127.0.0.1:5000/health`.
+
+## Usage
+
+```
+curl -F "image=@photo.jpg" -F "scale=4" http://127.0.0.1:5000/api/enhance
+```
+
+The response includes dimensions, file sizes, processing time, no-reference metrics and a `result_url` for download. PSNR / SSIM are computed only against ground-truth DIV2K references via `modules/evaluation.py`.
